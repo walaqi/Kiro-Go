@@ -423,3 +423,89 @@ func TestGetNextFallsBackToLowerTier(t *testing.T) {
 		t.Fatalf("expected fallback to low-weight account, got %#v", acc)
 	}
 }
+
+// TestReloadSplitsPassthroughFromKiro verifies the seventh account type
+// (base-url + api-key) is kept OUT of the weighted Kiro selection and lives in
+// the separate passthrough fallback list instead.
+func TestReloadSplitsPassthroughFromKiro(t *testing.T) {
+	cfgFile := filepath.Join(t.TempDir(), "config.json")
+	if err := config.Init(cfgFile); err != nil {
+		t.Fatalf("config.Init: %v", err)
+	}
+	if err := config.AddAccount(config.Account{ID: "kiro", Enabled: true}); err != nil {
+		t.Fatalf("AddAccount kiro: %v", err)
+	}
+	if err := config.AddAccount(config.Account{
+		ID:         "pt",
+		Enabled:    true,
+		AuthMethod: config.AuthMethodPassthrough,
+		BaseURL:    "https://api.example.com",
+	}); err != nil {
+		t.Fatalf("AddAccount passthrough: %v", err)
+	}
+
+	p := newTestPool()
+	p.Reload()
+
+	// Kiro selection must never return the passthrough account.
+	for i := 0; i < 10; i++ {
+		if got := p.GetNext(); got == nil || got.ID != "kiro" {
+			t.Fatalf("GetNext should only return the kiro account, got %#v", got)
+		}
+	}
+	// The passthrough account is reachable via the dedicated getter.
+	if got := p.GetPassthrough(nil); got == nil || got.ID != "pt" {
+		t.Fatalf("GetPassthrough should return the passthrough account, got %#v", got)
+	}
+}
+
+// TestHasKiroForModelIgnoresPassthrough confirms a deployment whose only enabled
+// account is a passthrough reports no Kiro capacity, so the fallback tier
+// engages.
+func TestHasKiroForModelIgnoresPassthrough(t *testing.T) {
+	cfgFile := filepath.Join(t.TempDir(), "config.json")
+	if err := config.Init(cfgFile); err != nil {
+		t.Fatalf("config.Init: %v", err)
+	}
+	if err := config.AddAccount(config.Account{
+		ID:         "pt",
+		Enabled:    true,
+		AuthMethod: config.AuthMethodPassthrough,
+		BaseURL:    "https://api.example.com",
+	}); err != nil {
+		t.Fatalf("AddAccount passthrough: %v", err)
+	}
+
+	p := newTestPool()
+	p.Reload()
+
+	if p.HasKiroForModel("claude-sonnet-4.5") {
+		t.Fatal("HasKiroForModel should be false when only a passthrough account exists")
+	}
+	if got := p.GetPassthrough(nil); got == nil || got.ID != "pt" {
+		t.Fatalf("expected passthrough account, got %#v", got)
+	}
+}
+
+// TestGetPassthroughRespectsCooldownAndExclusion verifies the fallback selector
+// skips excluded and cooling-down accounts, then falls back to the
+// shortest-cooldown one when all are cooling.
+func TestGetPassthroughRespectsCooldownAndExclusion(t *testing.T) {
+	p := newTestPool()
+	p.passthrough = []config.Account{
+		{ID: "a", Weight: 1, AuthMethod: config.AuthMethodPassthrough},
+		{ID: "b", Weight: 1, AuthMethod: config.AuthMethodPassthrough},
+	}
+
+	// Exclude a → must pick b.
+	if got := p.GetPassthrough(map[string]bool{"a": true}); got == nil || got.ID != "b" {
+		t.Fatalf("expected b when a excluded, got %#v", got)
+	}
+
+	// Both cooling down → shortest cooldown wins (a sooner than b).
+	p.cooldowns["a"] = time.Now().Add(time.Minute)
+	p.cooldowns["b"] = time.Now().Add(time.Hour)
+	if got := p.GetPassthrough(nil); got == nil || got.ID != "a" {
+		t.Fatalf("expected shortest-cooldown account a, got %#v", got)
+	}
+}

@@ -15,8 +15,13 @@ const tokenRefreshSkewSeconds int64 = 120
 
 // AccountPool 账号池
 type AccountPool struct {
-	mu            sync.RWMutex
-	accounts      []config.Account // 按权重降序排列（优先级高的在前）
+	mu       sync.RWMutex
+	accounts []config.Account // Kiro/OAuth 账号，按权重降序排列（优先级高的在前）
+	// passthrough holds the seventh account type (base-url + api-key). These are
+	// kept OUT of the weighted Kiro selection above and are only consulted as a
+	// fallback tier via GetPassthrough when no Kiro account can serve a request.
+	// Sorted by weight descending, same as accounts.
+	passthrough   []config.Account
 	totalAccounts int
 	cooldowns     map[string]time.Time       // 账号冷却时间
 	errorCounts   map[string]int             // 连续错误计数
@@ -51,7 +56,14 @@ func (p *AccountPool) Reload() {
 	enabled := config.GetEnabledAccounts()
 	allowOverUsage := config.GetAllowOverUsage()
 	var filtered []config.Account
+	var passthrough []config.Account
 	for _, a := range enabled {
+		// Passthrough accounts are a separate fallback tier: they never join the
+		// weighted Kiro selection and are not subject to Kiro quota gating.
+		if a.IsPassthrough() {
+			passthrough = append(passthrough, a)
+			continue
+		}
 		if isQuotaBlocked(a, allowOverUsage) {
 			continue
 		}
@@ -60,7 +72,11 @@ func (p *AccountPool) Reload() {
 	sort.SliceStable(filtered, func(i, j int) bool {
 		return effectiveWeight(filtered[i].Weight) > effectiveWeight(filtered[j].Weight)
 	})
+	sort.SliceStable(passthrough, func(i, j int) bool {
+		return effectiveWeight(passthrough[i].Weight) > effectiveWeight(passthrough[j].Weight)
+	})
 	p.accounts = filtered
+	p.passthrough = passthrough
 	p.totalAccounts = len(enabled)
 }
 
@@ -262,6 +278,90 @@ func (p *AccountPool) GetNextForModelExcluding(model string, excluded map[string
 	return best
 }
 
+// HasKiroCapacity reports whether the pool holds ANY enabled, non-quota-blocked
+// Kiro account at all (ignoring cooldown / near-expiry). Used to decide whether
+// a request can be served by the six Kiro account types before falling back to
+// the passthrough tier. Cooldown is intentionally ignored: a cooling-down Kiro
+// account is still "capacity" that will recover, so we don't want a transient
+// cooldown to divert traffic to passthrough.
+func (p *AccountPool) HasKiroCapacity() bool {
+	p.mu.RLock()
+	defer p.mu.RUnlock()
+	return len(p.accounts) > 0
+}
+
+// HasKiroForModel reports whether ANY Kiro account can serve the given model
+// (by cached model list), ignoring cooldown / near-expiry. When no account has
+// a model list yet (cold start) accountHasModel is optimistic, so this returns
+// true and the passthrough fallback stays dormant until Kiro is proven unable.
+func (p *AccountPool) HasKiroForModel(model string) bool {
+	p.mu.RLock()
+	defer p.mu.RUnlock()
+	for i := range p.accounts {
+		if p.accountHasModel(p.accounts[i].ID, model) {
+			return true
+		}
+	}
+	return false
+}
+
+// GetPassthrough returns the next available passthrough (fallback) account,
+// weight-layered and cooldown-aware, skipping any in excluded. Returns nil when
+// no passthrough account is available. Passthrough accounts are model-agnostic
+// (the target decides what it serves), so there is no per-model filtering here.
+func (p *AccountPool) GetPassthrough(excluded map[string]bool) *config.Account {
+	p.mu.RLock()
+	defer p.mu.RUnlock()
+
+	if len(p.passthrough) == 0 {
+		return nil
+	}
+	now := time.Now()
+
+	var candidates []*config.Account
+	var tierWeight int
+	for i := range p.passthrough {
+		acc := &p.passthrough[i]
+		w := effectiveWeight(acc.Weight)
+		if len(candidates) > 0 && w < tierWeight {
+			break
+		}
+		if excluded != nil && excluded[acc.ID] {
+			continue
+		}
+		if cooldown, ok := p.cooldowns[acc.ID]; ok && now.Before(cooldown) {
+			continue
+		}
+		if len(candidates) == 0 {
+			tierWeight = w
+		}
+		candidates = append(candidates, acc)
+	}
+	if len(candidates) > 0 {
+		return selectByUsage(candidates)
+	}
+
+	// All cooling down (or excluded): fall back to the shortest-cooldown one not
+	// excluded, so a single flaky target doesn't hard-block the fallback tier.
+	var best *config.Account
+	var earliest time.Time
+	for i := range p.passthrough {
+		acc := &p.passthrough[i]
+		if excluded != nil && excluded[acc.ID] {
+			continue
+		}
+		if cooldown, ok := p.cooldowns[acc.ID]; ok {
+			if best == nil || cooldown.Before(earliest) {
+				best = acc
+				earliest = cooldown
+			}
+		} else {
+			return acc
+		}
+	}
+	return best
+}
+
 // GetByID 根据 ID 获取账号
 func (p *AccountPool) GetByID(id string) *config.Account {
 	p.mu.RLock()
@@ -269,6 +369,11 @@ func (p *AccountPool) GetByID(id string) *config.Account {
 	for i := range p.accounts {
 		if p.accounts[i].ID == id {
 			return &p.accounts[i]
+		}
+	}
+	for i := range p.passthrough {
+		if p.passthrough[i].ID == id {
+			return &p.passthrough[i]
 		}
 	}
 	return nil
@@ -446,27 +551,38 @@ func (p *AccountPool) UpdateStats(id string, tokens int, credits float64) {
 	var requestCount, errorCount, totalTokens int
 	var totalCredits float64
 	var lastUsed int64
+	// A given id lives in exactly one of the two slices (accounts XOR
+	// passthrough), so scan both; the shared syncMatch closure applies the
+	// same update / duplicate-mirroring logic used before the passthrough split.
+	syncMatch := func(slice []config.Account, i int) {
+		if !updated {
+			slice[i].RequestCount++
+			slice[i].TotalTokens += tokens
+			slice[i].TotalCredits += credits
+			slice[i].LastUsed = time.Now().Unix()
+
+			requestCount = slice[i].RequestCount
+			errorCount = slice[i].ErrorCount
+			totalTokens = slice[i].TotalTokens
+			totalCredits = slice[i].TotalCredits
+			lastUsed = slice[i].LastUsed
+			updated = true
+			return
+		}
+		slice[i].RequestCount = requestCount
+		slice[i].ErrorCount = errorCount
+		slice[i].TotalTokens = totalTokens
+		slice[i].TotalCredits = totalCredits
+		slice[i].LastUsed = lastUsed
+	}
 	for i := range p.accounts {
 		if p.accounts[i].ID == id {
-			if !updated {
-				p.accounts[i].RequestCount++
-				p.accounts[i].TotalTokens += tokens
-				p.accounts[i].TotalCredits += credits
-				p.accounts[i].LastUsed = time.Now().Unix()
-
-				requestCount = p.accounts[i].RequestCount
-				errorCount = p.accounts[i].ErrorCount
-				totalTokens = p.accounts[i].TotalTokens
-				totalCredits = p.accounts[i].TotalCredits
-				lastUsed = p.accounts[i].LastUsed
-				updated = true
-				continue
-			}
-			p.accounts[i].RequestCount = requestCount
-			p.accounts[i].ErrorCount = errorCount
-			p.accounts[i].TotalTokens = totalTokens
-			p.accounts[i].TotalCredits = totalCredits
-			p.accounts[i].LastUsed = lastUsed
+			syncMatch(p.accounts, i)
+		}
+	}
+	for i := range p.passthrough {
+		if p.passthrough[i].ID == id {
+			syncMatch(p.passthrough, i)
 		}
 	}
 	if updated {
@@ -474,12 +590,13 @@ func (p *AccountPool) UpdateStats(id string, tokens int, credits float64) {
 	}
 }
 
-// GetAllAccounts 获取所有账号副本
+// GetAllAccounts 获取所有账号副本（含 passthrough 兜底账号）
 func (p *AccountPool) GetAllAccounts() []config.Account {
 	p.mu.RLock()
 	defer p.mu.RUnlock()
-	result := make([]config.Account, len(p.accounts))
-	copy(result, p.accounts)
+	result := make([]config.Account, 0, len(p.accounts)+len(p.passthrough))
+	result = append(result, p.accounts...)
+	result = append(result, p.passthrough...)
 	return result
 }
 

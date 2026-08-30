@@ -2,6 +2,7 @@ package proxy
 
 import (
 	"encoding/json"
+	"io"
 	"kiro-go/config"
 	accountpool "kiro-go/pool"
 	"net/http"
@@ -120,6 +121,79 @@ func TestClaudeNonStreamRetriesNextAccountAfterPreResponseFailure(t *testing.T) 
 	}
 	if len(resp.Content) == 0 || resp.Content[0].Text != "retried successfully" {
 		t.Fatalf("expected retried response content, got %#v", resp.Content)
+	}
+}
+
+// TestPassthroughForwardsVerbatimWhenNoKiroAccount verifies the seventh account
+// type: with no Kiro account able to serve the model, the Claude request body is
+// forwarded verbatim to the passthrough target's BaseURL + /v1/messages, the
+// api-key is sent (not the downstream credential), and the target's response is
+// streamed back unchanged.
+func TestPassthroughForwardsVerbatimWhenNoKiroAccount(t *testing.T) {
+	cfgFile := t.TempDir() + "/config.json"
+	if err := config.Init(cfgFile); err != nil {
+		t.Fatalf("config.Init: %v", err)
+	}
+
+	var gotPath, gotXApiKey, gotAuth, gotBody string
+	target := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		gotPath = r.URL.Path
+		gotXApiKey = r.Header.Get("x-api-key")
+		gotAuth = r.Header.Get("Authorization")
+		b, _ := io.ReadAll(r.Body)
+		gotBody = string(b)
+		w.Header().Set("Content-Type", "application/json")
+		w.WriteHeader(http.StatusOK)
+		_, _ = w.Write([]byte(`{"id":"msg_from_target","type":"message"}`))
+	}))
+	defer target.Close()
+
+	if err := config.AddAccount(config.Account{
+		ID:          "pt",
+		Enabled:     true,
+		AuthMethod:  config.AuthMethodPassthrough,
+		BaseURL:     target.URL,
+		AccessToken: "pt-secret-key",
+	}); err != nil {
+		t.Fatalf("AddAccount passthrough: %v", err)
+	}
+
+	// Inject a direct forward client so this test never calls
+	// http.ProxyFromEnvironment. That function caches the environment
+	// process-wide via sync.Once on first call, and this is the first test that
+	// would trigger it — leaving it in would poison TestBuildKiroTransport*
+	// which sets HTTPS_PROXY and expects a live env lookup.
+	forwardClientCache.Store("", &http.Client{Transport: &http.Transport{}})
+	t.Cleanup(func() { forwardClientCache.Delete("") })
+
+	p := accountpool.GetPool()
+	p.Reload()
+	h := &Handler{pool: p, promptCache: newPromptCacheTracker(defaultPromptCacheTTL)}
+
+	reqBody := `{"model":"claude-sonnet-4.5","max_tokens":16,"messages":[{"role":"user","content":"hi"}]}`
+	req := httptest.NewRequest(http.MethodPost, "/v1/messages", strings.NewReader(reqBody))
+	req.Header.Set("Authorization", "Bearer downstream-DO-NOT-FORWARD")
+	rec := httptest.NewRecorder()
+
+	h.handleClaudeMessagesInternal(rec, req)
+
+	if rec.Code != http.StatusOK {
+		t.Fatalf("expected 200 from passthrough target, got %d body=%s", rec.Code, rec.Body.String())
+	}
+	if gotPath != "/v1/messages" {
+		t.Fatalf("expected forward to /v1/messages, got %q", gotPath)
+	}
+	if gotXApiKey != "pt-secret-key" {
+		t.Fatalf("expected api-key forwarded as x-api-key, got %q", gotXApiKey)
+	}
+	if gotAuth == "Bearer downstream-DO-NOT-FORWARD" {
+		t.Fatalf("downstream credential must NOT leak to target, got %q", gotAuth)
+	}
+	if gotBody != reqBody {
+		t.Fatalf("body must be forwarded verbatim\n got: %s\nwant: %s", gotBody, reqBody)
+	}
+	if !strings.Contains(rec.Body.String(), "msg_from_target") {
+		t.Fatalf("expected target response streamed back, got %s", rec.Body.String())
 	}
 }
 

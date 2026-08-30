@@ -23,6 +23,20 @@ import (
 	"time"
 )
 
+// AuthMethodPassthrough marks the seventh account type: a raw reverse-proxy
+// target defined by a base URL + api-key. Unlike the six Kiro/OAuth types,
+// passthrough accounts carry no refresh token, never call the Kiro upstream,
+// and are not translated — the incoming request is forwarded verbatim to
+// BaseURL + the request path. They act as a fallback tier, selected only when
+// none of the Kiro account types can serve the requested model.
+const AuthMethodPassthrough = "passthrough"
+
+// IsPassthrough reports whether this account is a passthrough (base-url + api-key)
+// target rather than one of the six Kiro/OAuth account types.
+func (a Account) IsPassthrough() bool {
+	return a.AuthMethod == AuthMethodPassthrough
+}
+
 // GenerateMachineId generates a UUID v4 format machine identifier.
 // This ID is used to uniquely identify the proxy instance in Kiro API requests,
 // helping with request tracking and rate limiting on the server side.
@@ -48,13 +62,21 @@ type Account struct {
 	RefreshToken string `json:"refreshToken"`           // OAuth refresh token for token renewal
 	ClientID     string `json:"clientId,omitempty"`     // OIDC client ID (for IdC auth)
 	ClientSecret string `json:"clientSecret,omitempty"` // OIDC client secret (for IdC auth)
-	AuthMethod   string `json:"authMethod"`             // Authentication method: "idc" (AWS IdC) or "social" (GitHub/Google)
+	AuthMethod   string `json:"authMethod"`             // Authentication method: "idc" (AWS IdC), "social" (GitHub/Google), or "passthrough" (see AuthMethodPassthrough)
 	Provider     string `json:"provider,omitempty"`     // Identity provider name (e.g., "BuilderId", "GitHub")
 	Region       string `json:"region"`                 // AWS region for OIDC endpoints
 	StartUrl     string `json:"startUrl,omitempty"`     // AWS SSO start URL
 	ExpiresAt    int64  `json:"expiresAt,omitempty"`    // Token expiration timestamp (Unix seconds)
 	MachineId    string `json:"machineId,omitempty"`    // UUID machine identifier for request tracking
 	ProfileArn   string `json:"profileArn,omitempty"`   // CodeWhisperer/Kiro profile ARN for generation requests
+
+	// BaseURL is the upstream endpoint origin for passthrough accounts
+	// (AuthMethod == AuthMethodPassthrough). For these accounts the request is
+	// forwarded verbatim to BaseURL + the incoming request path (e.g.
+	// "https://api.example.com" + "/v1/messages"), with only the auth header
+	// swapped to the account's api-key (stored in AccessToken). Empty for the
+	// six OAuth-based Kiro account types.
+	BaseURL string `json:"baseURL,omitempty"`
 
 	// Per-account outbound proxy (falls back to global ProxyURL if empty)
 	ProxyURL string `json:"proxyURL,omitempty"`
