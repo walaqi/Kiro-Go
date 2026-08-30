@@ -299,6 +299,11 @@ func (h *Handler) refreshAllAccounts() {
 		if !account.Enabled || account.AccessToken == "" {
 			continue
 		}
+		// Passthrough accounts have no Kiro token to refresh and no Kiro usage to
+		// sync — skip them entirely.
+		if account.IsPassthrough() {
+			continue
+		}
 
 		// 检查 token 是否需要刷新
 		if account.ExpiresAt > 0 && time.Now().Unix() > account.ExpiresAt-tokenRefreshSkewSeconds {
@@ -599,6 +604,10 @@ func (h *Handler) refreshModelsCache() {
 	aggregated := make([]ModelInfo, 0)
 	for i := range accounts {
 		account := &accounts[i]
+		// Passthrough accounts don't expose a Kiro model list; skip.
+		if account.IsPassthrough() {
+			continue
+		}
 		if err := h.ensureValidToken(account); err != nil {
 			logger.Warnf("[ModelsCache] Skip %s token refresh failed: %v", account.Email, err)
 			h.handleAccountFailure(account, err)
@@ -854,11 +863,21 @@ func (h *Handler) handleClaudeMessagesInternal(w http.ResponseWriter, r *http.Re
 	estimatedInputTokens := estimateClaudeRequestInputTokens(effectiveReq)
 	cacheProfile := h.promptCache.BuildClaudeProfile(effectiveReq, estimatedInputTokens)
 
+	apiKeyID := apiKeyIDFromContext(r.Context())
+
+	// Passthrough fallback tier (seventh account type): when no Kiro account can
+	// serve this model, forward the ORIGINAL body verbatim to a base-url+api-key
+	// target. Uses req.Model (thinking suffix already stripped) for the Kiro
+	// capacity check but forwards the untouched body/model to the target. When it
+	// takes ownership of the response we return; otherwise fall through to Kiro.
+	if h.maybePassthrough(w, r, body, passthroughClaude, req.Model) {
+		return
+	}
+
 	// 转换请求
 	kiroPayload := ClaudeToKiro(&req, thinking)
 
 	// Stream or non-stream
-	apiKeyID := apiKeyIDFromContext(r.Context())
 	if req.Stream {
 		h.handleClaudeStream(w, kiroPayload, req.Model, thinking, thinkingResponseOpts, estimatedInputTokens, cacheProfile, apiKeyID)
 	} else {
@@ -1748,9 +1767,16 @@ func (h *Handler) handleOpenAIChat(w http.ResponseWriter, r *http.Request) {
 	req.Model = actualModel
 	estimatedInputTokens := estimateOpenAIRequestInputTokens(&req)
 
+	apiKeyID := apiKeyIDFromContext(r.Context())
+
+	// Passthrough fallback tier (seventh account type): forward the original body
+	// verbatim to a base-url+api-key target when no Kiro account serves this model.
+	if h.maybePassthrough(w, r, body, passthroughOpenAI, req.Model) {
+		return
+	}
+
 	kiroPayload := OpenAIToKiro(&req, thinking)
 
-	apiKeyID := apiKeyIDFromContext(r.Context())
 	if req.Stream {
 		h.handleOpenAIStream(w, kiroPayload, req.Model, thinking, estimatedInputTokens, apiKeyID)
 	} else {
@@ -2469,6 +2495,7 @@ func (h *Handler) apiGetAccounts(w http.ResponseWriter, r *http.Request) {
 			"authMethod":        a.AuthMethod,
 			"provider":          a.Provider,
 			"region":            a.Region,
+			"baseURL":           a.BaseURL,
 			"enabled":           a.Enabled,
 			"banStatus":         a.BanStatus,
 			"banReason":         a.BanReason,
@@ -2529,8 +2556,10 @@ func (h *Handler) apiAddAccount(w http.ResponseWriter, r *http.Request) {
 	}
 
 	h.pool.Reload()
-	// 新账号若已启用且有 token，立即拉取并缓存模型列表
-	if account.Enabled && account.AccessToken != "" {
+	// 新账号若已启用且有 token，立即拉取并缓存模型列表。
+	// Passthrough accounts have no Kiro model list (the target defines what it
+	// serves), so skip the fetch for them.
+	if account.Enabled && account.AccessToken != "" && !account.IsPassthrough() {
 		go func(acc config.Account) {
 			if err := h.fetchAndCacheAccountModels(&acc); err != nil {
 				logger.Warnf("[ModelsCache] Auto-refresh failed for new account %s: %v", acc.Email, err)
@@ -2590,6 +2619,15 @@ func (h *Handler) apiUpdateAccount(w http.ResponseWriter, r *http.Request, id st
 	if v, ok := updates["proxyURL"].(string); ok {
 		existing.ProxyURL = v
 	}
+	// Passthrough (seventh type) fields: the target base URL, and the api-key
+	// (stored in AccessToken). Only mutate the key when a non-empty value is sent
+	// so the panel can save other edits without clearing the stored secret.
+	if v, ok := updates["baseURL"].(string); ok {
+		existing.BaseURL = v
+	}
+	if v, ok := updates["apiKey"].(string); ok && v != "" {
+		existing.AccessToken = v
+	}
 
 	if err := config.UpdateAccount(id, *existing); err != nil {
 		w.WriteHeader(500)
@@ -2598,8 +2636,8 @@ func (h *Handler) apiUpdateAccount(w http.ResponseWriter, r *http.Request, id st
 	}
 
 	h.pool.Reload()
-	// 账号从禁用→启用时，自动拉取并缓存模型列表
-	if !oldEnabled && existing.Enabled && existing.AccessToken != "" {
+	// 账号从禁用→启用时，自动拉取并缓存模型列表（passthrough 账号无 Kiro 模型列表，跳过）
+	if !oldEnabled && existing.Enabled && existing.AccessToken != "" && !existing.IsPassthrough() {
 		go func(acc config.Account) {
 			if err := h.fetchAndCacheAccountModels(&acc); err != nil {
 				logger.Warnf("[ModelsCache] Auto-refresh failed for re-enabled account %s: %v", acc.Email, err)
@@ -2727,7 +2765,7 @@ func (h *Handler) apiBatchAccounts(w http.ResponseWriter, r *http.Request) {
 		for _, a := range accounts {
 			if idSet[a.ID] {
 				// 记录本次从禁用→启用、且有 token 的账号
-				if enabled && !a.Enabled && a.AccessToken != "" {
+				if enabled && !a.Enabled && a.AccessToken != "" && !a.IsPassthrough() {
 					toRefreshModels = append(toRefreshModels, a)
 				}
 				a.Enabled = enabled
@@ -2765,6 +2803,12 @@ func (h *Handler) apiBatchAccounts(w http.ResponseWriter, r *http.Request) {
 			}
 			if account == nil {
 				failCount++
+				continue
+			}
+			// Passthrough accounts have no Kiro token/usage to refresh; count as
+			// success without touching the Kiro APIs.
+			if account.IsPassthrough() {
+				successCount++
 				continue
 			}
 			// 刷新 token
@@ -3339,6 +3383,14 @@ func (h *Handler) apiTestAccount(w http.ResponseWriter, r *http.Request, id stri
 		return
 	}
 
+	// Passthrough accounts don't go through the Kiro pipeline, so the Kiro test
+	// request below is meaningless for them.
+	if account.IsPassthrough() {
+		w.WriteHeader(400)
+		json.NewEncoder(w).Encode(map[string]string{"error": "Test is not supported for passthrough accounts"})
+		return
+	}
+
 	if err := h.ensureValidToken(account); err != nil {
 		w.WriteHeader(500)
 		json.NewEncoder(w).Encode(map[string]string{"error": "Token refresh failed: " + err.Error()})
@@ -3404,6 +3456,17 @@ func (h *Handler) apiRefreshAccount(w http.ResponseWriter, r *http.Request, id s
 	if account == nil {
 		w.WriteHeader(404)
 		json.NewEncoder(w).Encode(map[string]string{"error": "Account not found"})
+		return
+	}
+
+	// Passthrough accounts have no Kiro token/usage to refresh; report success
+	// without touching the Kiro APIs so the panel's refresh button is a no-op
+	// rather than an error.
+	if account.IsPassthrough() {
+		json.NewEncoder(w).Encode(map[string]interface{}{
+			"success": true,
+			"message": "Passthrough account has no Kiro usage to refresh",
+		})
 		return
 	}
 

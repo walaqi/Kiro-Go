@@ -950,6 +950,7 @@
     if (normalized === 'builderid') return 'BuilderID';
     if (normalized === 'github') return t('local.providerGithub');
     if (normalized === 'google') return t('local.providerGoogle');
+    if (normalized === 'passthrough') return t('auth.passthrough');
     return method;
   }
   function getStatusBadge(a) {
@@ -2207,7 +2208,8 @@
     sso: 'fa-solid fa-shield-halved',
     local: 'fa-solid fa-folder-open',
     credentials: 'fa-solid fa-code',
-    cookie: 'fa-solid fa-cookie-bite'
+    cookie: 'fa-solid fa-cookie-bite',
+    passthrough: 'fa-solid fa-arrow-right-arrow-left'
   };
   function methodCard(type, title, desc) {
     var icon = METHOD_ICONS[type] || 'fa-solid fa-circle-plus';
@@ -2231,6 +2233,7 @@
     else if (type === 'local') modalLocal(title, body);
     else if (type === 'credentials') modalCredentials(title, body);
     else if (type === 'cookie') modalCookie(title, body);
+    else if (type === 'passthrough') modalPassthrough(title, body);
     if (!modal.classList.contains('active')) openDialog('addModal');
     enhanceCustomSelects(body);
   }
@@ -2250,6 +2253,7 @@
       methodCard('local', t('modal.localTitle'), t('modal.localDesc')) +
       methodCard('credentials', t('modal.credentialsTitle'), t('modal.credentialsDesc')) +
       methodCard('cookie', t('modal.cookieTitle'), t('modal.cookieDesc')) +
+      methodCard('passthrough', t('modal.passthroughTitle'), t('modal.passthroughDesc')) +
       '</div>' +
       '<div class="modal-footer"><button class="btn btn-secondary" data-close-add="1" type="button">' + escapeHtml(t('common.cancel')) + '</button></div>';
   }
@@ -2406,6 +2410,24 @@
       '</div>';
     $('importCookieBtn').addEventListener('click', importFromCookie);
   }
+  function modalPassthrough(title, body) {
+    title.textContent = t('modal.passthroughTitle');
+    body.innerHTML =
+      '<p class="help-block">' + escapeHtml(t('modal.passthroughDesc')) + '</p>' +
+      '<div class="form-group"><label>' + escapeHtml(t('passthrough.nickname')) + '</label>' +
+      '<input type="text" id="ptNickname" placeholder="' + escapeAttr(t('passthrough.nicknamePlaceholder')) + '" /></div>' +
+      '<div class="form-group"><label>' + escapeHtml(t('passthrough.baseUrl')) + '</label>' +
+      '<input type="text" id="ptBaseUrl" placeholder="https://api.example.com" /></div>' +
+      '<div class="form-group"><label>' + escapeHtml(t('passthrough.apiKey')) + '</label>' +
+      '<input type="text" id="ptApiKey" class="font-mono" placeholder="sk-..." /></div>' +
+      '<div class="form-group"><label>' + escapeHtml(t('passthrough.weight')) + ' <small>' + escapeHtml(t('passthrough.weightHint')) + '</small></label>' +
+      '<input type="number" id="ptWeight" value="1" min="1" /></div>' +
+      '<div class="modal-footer">' +
+      '<button class="btn btn-secondary" data-modal-goto="add" type="button">' + escapeHtml(t('common.back')) + '</button>' +
+      '<button class="btn btn-primary" id="addPassthroughBtn" type="button">' + escapeHtml(t('common.add')) + '</button>' +
+      '</div>';
+    $('addPassthroughBtn').addEventListener('click', addPassthroughAccount);
+  }
   function updateLocalFields() {
     const p = $('localProvider').value;
     $('localClientGroup').classList.toggle('hidden', p === 'Google' || p === 'Github');
@@ -2553,6 +2575,27 @@
       closeModal(); loadAccounts(); loadStats();
       toastPrimary(t('cookie.importSuccess') + ': ' + (d.account?.email || d.account?.id));
       autoRefreshNewAccount(d.account?.id);
+    } else toastError(t('common.failed') + ': ' + (d.error || ''));
+  }
+  async function addPassthroughAccount() {
+    const baseURL = $('ptBaseUrl').value.trim();
+    const apiKey = $('ptApiKey').value.trim();
+    if (!baseURL) return toastWarning(t('passthrough.baseUrlMissing'));
+    if (!apiKey) return toastWarning(t('passthrough.apiKeyMissing'));
+    const weight = parseInt($('ptWeight').value, 10) || 1;
+    const payload = {
+      authMethod: 'passthrough',
+      nickname: $('ptNickname').value.trim(),
+      baseURL: baseURL,
+      accessToken: apiKey,
+      weight: weight,
+      enabled: true
+    };
+    const res = await api('/accounts', { method: 'POST', body: JSON.stringify(payload) });
+    const d = await res.json();
+    if (d.success) {
+      closeModal(); loadAccounts(); loadStats();
+      toastPrimary(t('passthrough.addSuccess'));
     } else toastError(t('common.failed') + ': ' + (d.error || ''));
   }
   async function importSsoToken() {
